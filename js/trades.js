@@ -54,6 +54,14 @@
   // building right now" feed.
   var WANT_ROWS = 600;
   var ROWS_WARN_AT = 20000;
+  /* Since December 2026 the endpoint answers at most 50 trades a request and
+   * only to hoopsmatic.com pages (it used to hand anyone the whole log). So the
+   * feed asks for pages of PAGE (limit=50&offset=0, 50, 100...) until it holds
+   * WANT_ROWS rows, then keeps the newest WANT_ROWS, the same rows the single
+   * limit=600 request gave: the same cards. The first FIRST_PAGES go out
+   * together; the rest one at a time, never more than MAX_PAGES. A row two
+   * pages both carry (the log grew between requests) is kept once. */
+  var PAGE = 50, FIRST_PAGES = 4, MAX_PAGES = 16;
   /* The tool sits at the root, not at /transactionmaster. The link check
    * settled it: hoopsmatic.com/ answers 200 with the title "NBA Trade
    * Machine", and /transactionmaster answers 404 with "No route for
@@ -848,19 +856,10 @@
 
   /* ---------------- public ---------------- */
 
-  /** Resolves to trade cards, or [] if the log is unreachable. Never throws:
-   *  the Trades tab keeps its sample cards on any failure. */
-  function load() {
-    // The digest is independent of the log: it is fetched alongside it and
-    // simply absent if it fails.
-    var digest = loadHeadshots().then(loadDigests);
-    // Independent of both the log and the digest: it needs neither to answer,
-    // and resolves to null rather than throwing if it cannot.
-    var movers = loadMovers();
-    return loadHeadshots().then(function () {
-      var sep = TRADE_LOG_URL.indexOf("?") >= 0 ? "&" : "?";
-      return fetch(TRADE_LOG_URL + sep + "limit=" + WANT_ROWS, { credentials: "omit" });
-    }).then(function (r) {
+  // One page of the log: its rows, newest first.
+  function logPage(k) {
+    var sep = TRADE_LOG_URL.indexOf("?") >= 0 ? "&" : "?";
+    return fetch(TRADE_LOG_URL + sep + "limit=" + PAGE + "&offset=" + (k * PAGE), { credentials: "omit" }).then(function (r) {
       if (!r.ok) throw new Error("trade-log " + r.status);
       var len = r.headers.get("content-length");
       if (len && +len > 2000000) {
@@ -871,6 +870,43 @@
     }).then(function (json) {
       var rows = json && (json.rows || json.trades);
       if (!Array.isArray(rows)) throw new Error("unexpected shape: " + Object.keys(json || {}).join(","));
+      return rows;
+    });
+  }
+  // The newest WANT_ROWS rows of the log, from pages of PAGE (see PAGE above).
+  function loadLogRows() {
+    var out = [], seen = {}, done = false;
+    function add(rows) {
+      if (rows.length < PAGE) done = true;   // a short page: the log has no more
+      rows.forEach(function (r) {
+        var key = [r.ts, r.player, r.from_team, r.to_team].join("|");
+        if (seen[key]) return;
+        seen[key] = 1;
+        out.push(r);
+      });
+    }
+    var first = [];
+    for (var k = 0; k < FIRST_PAGES; k++) first.push(logPage(k));
+    return Promise.all(first).then(function (pages) {
+      pages.forEach(function (rows) { if (!done) add(rows); });
+      function next(k) {
+        if (done || out.length >= WANT_ROWS || k >= MAX_PAGES) return out.slice(0, WANT_ROWS);
+        return logPage(k).then(function (rows) { add(rows); return next(k + 1); });
+      }
+      return next(FIRST_PAGES);
+    });
+  }
+
+  /** Resolves to trade cards, or [] if the log is unreachable. Never throws:
+   *  the Trades tab keeps its sample cards on any failure. */
+  function load() {
+    // The digest is independent of the log: it is fetched alongside it and
+    // simply absent if it fails.
+    var digest = loadHeadshots().then(loadDigests);
+    // Independent of both the log and the digest: it needs neither to answer,
+    // and resolves to null rather than throwing if it cannot.
+    var movers = loadMovers();
+    return loadHeadshots().then(loadLogRows).then(function (rows) {
       if (rows.length > ROWS_WARN_AT) {
         console.warn("[doomscroll] trade log returned " + rows.length.toLocaleString() +
           " rows; using the newest " + WANT_ROWS + ".");
